@@ -1,0 +1,305 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+<title>ECHO TRACK — 1-Phone + micro:bit V2</title>
+<style>
+  :root {
+    --bg: #0b0f14;
+    --panel: #131a24;
+    --line: #233042;
+    --text: #e6eef8;
+    --muted: #8496ad;
+    --accent: #38bdf8;
+    --ok: #34d399;
+    --warn: #fbbf24;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  body {
+    margin: 0 auto;
+    max-width: 480px;
+    padding: 14px;
+    font-family: system-ui, -apple-system, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+  }
+  h1 { font-size: 1.25rem; margin: 0 0 4px; letter-spacing: 0.08em; }
+  h2 { font-size: 0.9rem; margin: 0 0 8px; color: var(--accent); text-transform: uppercase; letter-spacing: 0.06em; }
+  .sub { font-size: 0.84rem; color: var(--muted); margin: 0 0 12px; }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 12px;
+    margin-bottom: 12px;
+  }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  button, label.btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 100%;
+    padding: 12px;
+    border-radius: 10px;
+    border: 1px solid var(--line);
+    background: #1a2433;
+    color: var(--text);
+    font: inherit;
+    font-weight: 600;
+    cursor: pointer;
+    text-align: center;
+  }
+  button.primary { background: #0284c7; border-color: #38bdf8; }
+  button.ok { background: #065f46; border-color: #34d399; }
+  label.btn.warn { background: #78350f; border-color: #fbbf24; }
+  .pill {
+    display: inline-block;
+    padding: 4px 9px;
+    border-radius: 999px;
+    font-size: 0.78rem;
+    background: #1e293b;
+  }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .slider-wrap { margin-top: 10px; }
+  .slider-wrap label {
+    display: flex;
+    justify-content: space-between;
+    font-size: 0.78rem;
+    color: var(--muted);
+    margin-bottom: 4px;
+  }
+  input[type="range"] { width: 100%; }
+  #gallery {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 8px;
+    margin-top: 10px;
+  }
+  #gallery img {
+    width: 100%;
+    border-radius: 8px;
+    border: 1px solid var(--line);
+    aspect-ratio: 4 / 3;
+    object-fit: cover;
+  }
+  input[type="file"] { display: none; }
+</style>
+</head>
+<body>
+  <h1>ECHO TRACK</h1>
+  <p class="sub">1 phone with headphones • micro:bit V2 compass stream • Proximity buzz • Tag photos</p>
+
+  <div class="card">
+    <h2>1. Connect micro:bit V2</h2>
+    <div class="grid2" style="margin-bottom:8px;">
+      <button id="btBtn" class="primary">Connect micro:bit</button>
+      <button id="compassBtn">Enable Phone Compass</button>
+    </div>
+    <div class="row">
+      <span class="pill" id="btStatus">Bluetooth: Disconnected</span>
+      <span class="pill" id="rangePill">Proximity: Waiting</span>
+      <span class="pill" id="earPill">Ear: Center</span>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>2. Stereo Panning Radar</h2>
+    <p class="sub">Pans between your left and right headphone ear using the angle difference between your phone and the micro:bit V2. Close range plays loud and vibrates the phone.</p>
+    <div class="grid2">
+      <button id="pingBtn" class="ok">Ping Now</button>
+      <button id="autoBtn">Auto-Ping: OFF</button>
+    </div>
+    <div class="slider-wrap">
+      <label for="proxSlider">
+        <span>Signal Strength (auto-updated by Bluetooth jitter)</span>
+        <span id="proxPct">50%</span>
+      </label>
+      <input id="proxSlider" type="range" min="10" max="100" value="50" />
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>3. Take Tag Photos</h2>
+    <p class="sub">Snap a photo when you spot the other person. Shots appear below right away.</p>
+    <label class="btn warn" for="picInput">Take Picture</label>
+    <input id="picInput" type="file" accept="image/*" capture="environment" />
+    <div id="gallery"></div>
+  </div>
+
+<script>
+const UART_SERVICE = "6e400001-b5a3-f393-e0a9-e50e24dcca9e";
+const UART_TX_CHAR = "6e400002-b5a3-f393-e0a9-e50e24dcca9e";
+const EXPECTED_INTERVAL_MS = 400;
+
+const $ = (id) => document.getElementById(id);
+
+let audioCtx = null;
+let autoTimer = null;
+let phoneHeading = 0;
+let targetHeading = 0;
+let proximity = 0.5; // 0.1 = far (quiet), 1.0 = close (loud + buzz)
+let lastPacketAt = 0;
+let rxBuffer = "";
+
+function ensureAudio() {
+  if (!audioCtx) {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    audioCtx = new AC();
+  }
+  if (audioCtx.state === "suspended") audioCtx.resume();
+}
+
+function shortestAngleDiff(targetDeg, sourceDeg) {
+  return ((targetDeg - sourceDeg + 540) % 360) - 180;
+}
+
+function updateProximityUI() {
+  const pct = Math.round(proximity * 100);
+  $("proxSlider").value = pct;
+  $("proxPct").textContent = `${pct}%`;
+  $("rangePill").textContent =
+    proximity >= 0.75 ? "Proximity: CLOSE (Buzz)" :
+    proximity >= 0.4 ? "Proximity: MID" :
+    "Proximity: FAR (Quiet)";
+}
+
+function triggerRadarPing() {
+  ensureAudio();
+  const diffDeg = shortestAngleDiff(targetHeading, phoneHeading);
+  const pan = Math.max(-1, Math.min(1, Math.sin((diffDeg * Math.PI) / 180)));
+  const gainLevel = Math.max(0.08, Math.min(0.92, proximity * 0.92));
+
+  const now = audioCtx.currentTime;
+  const osc = audioCtx.createOscillator();
+  const gain = audioCtx.createGain();
+  const panner = audioCtx.createStereoPanner();
+
+  osc.type = "sine";
+  const startFreq = 620 + proximity * 380;
+  osc.frequency.setValueAtTime(startFreq, now);
+  osc.frequency.exponentialRampToValueAtTime(startFreq * 0.62, now + 0.25);
+
+  gain.gain.setValueAtTime(0.0001, now);
+  gain.gain.linearRampToValueAtTime(gainLevel, now + 0.02);
+  gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.3);
+
+  panner.pan.setValueAtTime(pan, now);
+  osc.connect(gain).connect(panner).connect(audioCtx.destination);
+  osc.start(now);
+  osc.stop(now + 0.32);
+
+  if (proximity >= 0.75 && navigator.vibrate) {
+    navigator.vibrate([120, 60, 120]);
+  }
+
+  $("earPill").textContent =
+    pan < -0.55 ? "Ear: Left Ear" :
+    pan < -0.15 ? "Ear: Left" :
+    pan > 0.55 ? "Ear: Right Ear" :
+    pan > 0.15 ? "Ear: Right" :
+    "Ear: Center";
+
+  updateProximityUI();
+}
+
+function parseUartChunk(text) {
+  rxBuffer += text;
+  const lines = rxBuffer.split(/\r?\n/);
+  rxBuffer = lines.pop() || "";
+
+  for (const line of lines) {
+    const clean = line.trim();
+    if (clean === "") continue;
+    const heading = Number(clean);
+    if (Number.isNaN(heading)) continue;
+
+    targetHeading = ((heading % 360) + 360) % 360;
+
+    const now = performance.now();
+    if (lastPacketAt > 0) {
+      const gap = now - lastPacketAt;
+      const jitter = Math.abs(gap - EXPECTED_INTERVAL_MS);
+      const sample = Math.max(0.1, Math.min(1, 1 - jitter / 650));
+      proximity = proximity * 0.65 + sample * 0.35;
+      if (proximity >= 0.75 && navigator.vibrate) {
+        navigator.vibrate(90);
+      }
+      updateProximityUI();
+    }
+    lastPacketAt = now;
+  }
+}
+
+$("btBtn").onclick = async () => {
+  if (!navigator.bluetooth) {
+    alert("Use Chrome on Android or Bluefy on iPhone for Web Bluetooth.");
+    return;
+  }
+  try {
+    ensureAudio();
+    const device = await navigator.bluetooth.requestDevice({
+      filters: [{ namePrefix: "BBC micro:bit" }],
+      optionalServices: [UART_SERVICE]
+    });
+    const server = await device.gatt.connect();
+    const service = await server.getPrimaryService(UART_SERVICE);
+    const txChar = await service.getCharacteristic(UART_TX_CHAR);
+    await txChar.startNotifications();
+    txChar.addEventListener("characteristicvaluechanged", (event) => {
+      const chunk = new TextDecoder().decode(event.target.value);
+      parseUartChunk(chunk);
+    });
+    device.addEventListener("gattserverdisconnected", () => {
+      lastPacketAt = 0;
+      $("btStatus").textContent = "Bluetooth: Disconnected";
+    });
+    $("btStatus").textContent = `Bluetooth: ${device.name || "Connected"}`;
+  } catch (err) {
+    $("btStatus").textContent = "Bluetooth: Cancelled / Error";
+  }
+};
+
+$("compassBtn").onclick = async () => {
+  if (typeof DeviceOrientationEvent !== "undefined" && typeof DeviceOrientationEvent.requestPermission === "function") {
+    const res = await DeviceOrientationEvent.requestPermission();
+    if (res !== "granted") return alert("Compass permission denied.");
+  }
+  window.addEventListener("deviceorientation", (e) => {
+    phoneHeading = typeof e.webkitCompassHeading === "number"
+      ? e.webkitCompassHeading
+      : (360 - (e.alpha || 0)) % 360;
+  });
+  $("compassBtn").textContent = "Compass: Active";
+};
+
+$("proxSlider").oninput = () => {
+  proximity = Number($("proxSlider").value) / 100;
+  updateProximityUI();
+};
+
+$("pingBtn").onclick = triggerRadarPing;
+
+$("autoBtn").onclick = () => {
+  if (autoTimer) {
+    clearInterval(autoTimer);
+    autoTimer = null;
+    $("autoBtn").textContent = "Auto-Ping: OFF";
+  } else {
+    triggerRadarPing();
+    autoTimer = setInterval(triggerRadarPing, 1100);
+    $("autoBtn").textContent = "Auto-Ping: ON";
+  }
+};
+
+$("picInput").onchange = (e) => {
+  const file = e.target.files && e.target.files[0];
+  if (!file) return;
+  const img = document.createElement("img");
+  img.src = URL.createObjectURL(file);
+  img.alt = "Tag photo";
+  $("gallery").prepend(img);
+};
+</script>
+</body>
+</html>
